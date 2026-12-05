@@ -4,6 +4,11 @@ import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Color;
+import android.graphics.drawable.ColorDrawable;
+import android.util.LruCache;
 import android.net.Uri;
 import android.text.Editable;
 import android.text.InputType;
@@ -12,6 +17,8 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.ArrayAdapter;
 import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.TextView;
@@ -30,6 +37,7 @@ import java.util.Locale;
 import java.util.Map;
 
 import app.morphe.extension.shared.Utils;
+import app.morphe.extension.shared.requests.Requester;
 import app.morphe.extension.youtube.patches.LegacyPlayerControlsPatch;
 import app.morphe.extension.youtube.patches.VideoInformation;
 
@@ -38,6 +46,12 @@ public final class VideoBookmarkButton {
     private static final String PREFS = "morphe_video_bookmarks";
     private static final String VIDEO_PREFIX = "video_";
     private static final long DUPLICATE_WINDOW_MS = 3000L;
+    private static final int THUMBNAIL_CACHE_BYTES = 12 * 1024 * 1024;
+    private static final int THUMBNAIL_TIMEOUT_MS = 5000;
+    private static final LruCache<String, Bitmap> thumbnailCache = new LruCache<String, Bitmap>(THUMBNAIL_CACHE_BYTES) {
+        @Override protected int sizeOf(String key, Bitmap value) { return value.getByteCount(); }
+    };
+    private static final java.util.Set<String> thumbnailsLoading = new java.util.HashSet<>();
 
     private VideoBookmarkButton() {}
 
@@ -59,15 +73,17 @@ public final class VideoBookmarkButton {
 
     private static final class LibraryRow {
         final String header;
+        final String videoId;
         final Bookmark bookmark;
 
-        private LibraryRow(String header, Bookmark bookmark) {
+        private LibraryRow(String header, String videoId, Bookmark bookmark) {
             this.header = header;
+            this.videoId = videoId;
             this.bookmark = bookmark;
         }
 
-        static LibraryRow header(String title) { return new LibraryRow(title, null); }
-        static LibraryRow bookmark(Bookmark value) { return new LibraryRow(null, value); }
+        static LibraryRow header(String title, String videoId) { return new LibraryRow(title, videoId, null); }
+        static LibraryRow bookmark(Bookmark value) { return new LibraryRow(null, value.videoId, value); }
         boolean isHeader() { return bookmark == null; }
 
         @Override public String toString() {
@@ -266,17 +282,35 @@ public final class VideoBookmarkButton {
             ArrayAdapter<LibraryRow> adapter = new ArrayAdapter<LibraryRow>(
                     context, android.R.layout.simple_list_item_1, visibleRows) {
                 @Override public View getView(int position, View convertView, ViewGroup parent) {
-                    TextView row = (TextView) super.getView(position, convertView, parent);
                     LibraryRow item = getItem(position);
                     if (item != null && item.isHeader()) {
-                        row.setTypeface(null, android.graphics.Typeface.BOLD);
-                        row.setTextSize(14);
-                        row.setPadding(pad / 2, pad, pad / 2, pad / 3);
-                    } else {
-                        row.setTypeface(null, android.graphics.Typeface.NORMAL);
-                        row.setTextSize(14);
-                        row.setPadding(pad / 2, pad / 3, pad / 2, pad / 3);
+                        LinearLayout row = new LinearLayout(context);
+                        row.setGravity(android.view.Gravity.CENTER_VERTICAL);
+                        row.setPadding(pad / 2, pad / 2, pad / 2, pad / 3);
+                        ImageView thumbnail = new ImageView(context);
+                        thumbnail.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                        thumbnail.setBackground(new ColorDrawable(Color.rgb(38, 38, 38)));
+                        LinearLayout.LayoutParams imageParams = new LinearLayout.LayoutParams(
+                                (int) (112 * context.getResources().getDisplayMetrics().density),
+                                (int) (63 * context.getResources().getDisplayMetrics().density));
+                        imageParams.rightMargin = pad;
+                        row.addView(thumbnail, imageParams);
+                        TextView title = new TextView(context);
+                        title.setText(item.header);
+                        title.setTypeface(null, android.graphics.Typeface.BOLD);
+                        title.setTextSize(14);
+                        title.setMaxLines(2);
+                        title.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                        row.addView(title, new LinearLayout.LayoutParams(0,
+                                LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+                        loadThumbnail(thumbnail, item.videoId);
+                        return row;
                     }
+
+                    TextView row = (TextView) super.getView(position, convertView, parent);
+                    row.setTypeface(null, android.graphics.Typeface.NORMAL);
+                    row.setTextSize(14);
+                    row.setPadding(pad / 2, pad / 3, pad / 2, pad / 3);
                     return row;
                 }
             };
@@ -310,7 +344,7 @@ public final class VideoBookmarkButton {
                     if (group.isEmpty()) continue;
                     Bookmark first = group.get(0);
                     String title = first.videoTitle.trim().isEmpty() ? "Vidéo YouTube" : first.videoTitle.trim();
-                    visibleRows.add(LibraryRow.header(title + "  ·  " + group.size()));
+                    visibleRows.add(LibraryRow.header(title + "  ·  " + group.size(), first.videoId));
                     for (Bookmark b : group) {
                         visibleRows.add(LibraryRow.bookmark(b));
                         visibleCount++;
@@ -363,6 +397,52 @@ public final class VideoBookmarkButton {
         } catch (Exception ex) {
             app.morphe.extension.shared.Logger.printException(() -> "Could not show all bookmarks", ex);
         }
+    }
+
+    private static void loadThumbnail(ImageView view, String videoId) {
+        view.setTag(videoId);
+        Bitmap cached = thumbnailCache.get(videoId);
+        if (cached != null) {
+            view.setImageBitmap(cached);
+            return;
+        }
+        view.setImageDrawable(new ColorDrawable(Color.rgb(38, 38, 38)));
+        synchronized (thumbnailsLoading) {
+            if (!thumbnailsLoading.add(videoId)) return;
+        }
+        Utils.runOnBackgroundThread(() -> {
+            Bitmap bitmap = null;
+            try {
+                if (VideoInformation.isVideoId(videoId)) {
+                    java.net.HttpURLConnection connection = Requester.openConnection(
+                            "https://i.ytimg.com/vi/" + videoId + "/mqdefault.jpg");
+                    connection.setConnectTimeout(THUMBNAIL_TIMEOUT_MS);
+                    connection.setReadTimeout(THUMBNAIL_TIMEOUT_MS);
+                    try {
+                        if (connection.getResponseCode() == Requester.HTTP_STATUS_CODE_SUCCESS) {
+                            try (java.io.InputStream stream = connection.getInputStream()) {
+                                BitmapFactory.Options options = new BitmapFactory.Options();
+                                options.inSampleSize = 2;
+                                options.inPreferredConfig = Bitmap.Config.RGB_565;
+                                bitmap = BitmapFactory.decodeStream(stream, null, options);
+                            }
+                        }
+                    } finally {
+                        connection.disconnect();
+                    }
+                }
+            } catch (Exception ex) {
+                app.morphe.extension.shared.Logger.printDebug(() -> "Could not load bookmark thumbnail: " + videoId, ex);
+            }
+            final Bitmap result = bitmap;
+            Utils.runOnMainThread(() -> {
+                synchronized (thumbnailsLoading) { thumbnailsLoading.remove(videoId); }
+                if (result != null) {
+                    thumbnailCache.put(videoId, result);
+                    if (videoId.equals(view.getTag())) view.setImageBitmap(result);
+                }
+            });
+        });
     }
 
     private static void actions(Context context, String id, Bookmark target, Runnable onChanged) {
