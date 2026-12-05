@@ -281,6 +281,19 @@ public final class VideoBookmarkButton {
             List<LibraryRow> visibleRows = new ArrayList<>();
             ArrayAdapter<LibraryRow> adapter = new ArrayAdapter<LibraryRow>(
                     context, android.R.layout.simple_list_item_1, visibleRows) {
+                // Headers use a LinearLayout with a thumbnail, while bookmark rows use a TextView.
+                // Keep them in separate recycling pools so ArrayAdapter never receives a header
+                // LinearLayout as the convertView for a simple_list_item_1 row.
+                @Override public int getViewTypeCount() { return 2; }
+                @Override public int getItemViewType(int position) {
+                    LibraryRow item = getItem(position);
+                    return item != null && item.isHeader() ? 0 : 1;
+                }
+                @Override public boolean areAllItemsEnabled() { return false; }
+                @Override public boolean isEnabled(int position) {
+                    LibraryRow item = getItem(position);
+                    return item != null && !item.isHeader();
+                }
                 @Override public View getView(int position, View convertView, ViewGroup parent) {
                     LibraryRow item = getItem(position);
                     if (item != null && item.isHeader()) {
