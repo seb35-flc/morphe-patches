@@ -9,6 +9,7 @@ import android.text.Editable;
 import android.text.InputType;
 import android.text.TextWatcher;
 import android.view.View;
+import android.view.ViewGroup;
 import android.widget.ArrayAdapter;
 import android.widget.EditText;
 import android.widget.LinearLayout;
@@ -23,6 +24,7 @@ import org.json.JSONObject;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -52,6 +54,26 @@ public final class VideoBookmarkButton {
             this.createdAt = createdAt;
             this.videoTitle = videoTitle == null ? "" : videoTitle;
             this.label = label == null ? "" : label;
+        }
+    }
+
+    private static final class LibraryRow {
+        final String header;
+        final Bookmark bookmark;
+
+        private LibraryRow(String header, Bookmark bookmark) {
+            this.header = header;
+            this.bookmark = bookmark;
+        }
+
+        static LibraryRow header(String title) { return new LibraryRow(title, null); }
+        static LibraryRow bookmark(Bookmark value) { return new LibraryRow(null, value); }
+        boolean isHeader() { return bookmark == null; }
+
+        @Override public String toString() {
+            if (isHeader()) return header;
+            String label = bookmark.label.trim().isEmpty() ? "Repère" : bookmark.label.trim();
+            return "     •  " + label + "   ·   " + format(bookmark.timeMs);
         }
     }
 
@@ -108,7 +130,7 @@ public final class VideoBookmarkButton {
                 if (item == null) continue;
                 long time = item.optLong("time", -1);
                 if (time >= 0) {
-                    // createdAt is absent on older bookmarks; keep those entries and show them too.
+                    // Older entries without createdAt remain visible; they are sorted after dated entries.
                     result.add(new Bookmark(id, time, item.optLong("createdAt", 0L),
                             item.optString("title", ""), item.optString("label", "")));
                 }
@@ -140,8 +162,7 @@ public final class VideoBookmarkButton {
             for (String storedKey : all.keySet()) {
                 if (!storedKey.startsWith(VIDEO_PREFIX)) continue;
                 String id = storedKey.substring(VIDEO_PREFIX.length());
-                if (id.isEmpty()) continue;
-                result.addAll(read(id));
+                if (!id.isEmpty()) result.addAll(read(id));
             }
         } catch (Exception ex) {
             app.morphe.extension.shared.Logger.printException(() -> "Could not read all bookmarks", ex);
@@ -177,12 +198,6 @@ public final class VideoBookmarkButton {
         } catch (Exception ex) {
             app.morphe.extension.shared.Logger.printException(() -> "Could not save bookmark", ex);
         }
-    }
-
-    private static String rowTitle(Bookmark b) {
-        String title = b.videoTitle.trim().isEmpty() ? "Vidéo YouTube" : b.videoTitle.trim();
-        String label = b.label.trim().isEmpty() ? "Repère" : b.label.trim();
-        return title + "\n" + label + "  ·  " + format(b.timeMs);
     }
 
     private static void showList(Context context) {
@@ -247,8 +262,24 @@ public final class VideoBookmarkButton {
             content.addView(list, new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, (int) (360 * context.getResources().getDisplayMetrics().density)));
 
-            List<Bookmark> visible = new ArrayList<>(all);
-            ArrayAdapter<String> adapter = new ArrayAdapter<>(context, android.R.layout.simple_list_item_1);
+            List<LibraryRow> visibleRows = new ArrayList<>();
+            ArrayAdapter<LibraryRow> adapter = new ArrayAdapter<LibraryRow>(
+                    context, android.R.layout.simple_list_item_1, visibleRows) {
+                @Override public View getView(int position, View convertView, ViewGroup parent) {
+                    TextView row = (TextView) super.getView(position, convertView, parent);
+                    LibraryRow item = getItem(position);
+                    if (item != null && item.isHeader()) {
+                        row.setTypeface(null, android.graphics.Typeface.BOLD);
+                        row.setTextSize(14);
+                        row.setPadding(pad / 2, pad, pad / 2, pad / 3);
+                    } else {
+                        row.setTypeface(null, android.graphics.Typeface.NORMAL);
+                        row.setTextSize(14);
+                        row.setPadding(pad / 2, pad / 3, pad / 2, pad / 3);
+                    }
+                    return row;
+                }
+            };
             list.setAdapter(adapter);
 
             AlertDialog dialog = new AlertDialog.Builder(context)
@@ -259,16 +290,33 @@ public final class VideoBookmarkButton {
 
             Runnable refresh = () -> {
                 String query = search.getText().toString().trim().toLowerCase(Locale.ROOT);
-                visible.clear();
-                adapter.clear();
+                Map<String, List<Bookmark>> groups = new LinkedHashMap<>();
                 for (Bookmark b : all) {
-                    String haystack = (b.videoTitle + " " + b.label + " " + format(b.timeMs)).toLowerCase(Locale.ROOT);
+                    String title = b.videoTitle.trim().isEmpty() ? "Vidéo YouTube" : b.videoTitle.trim();
+                    String haystack = (title + " " + b.label + " " + format(b.timeMs)).toLowerCase(Locale.ROOT);
                     if (query.isEmpty() || haystack.contains(query)) {
-                        visible.add(b);
-                        adapter.add(rowTitle(b));
+                        List<Bookmark> group = groups.get(b.videoId);
+                        if (group == null) {
+                            group = new ArrayList<>();
+                            groups.put(b.videoId, group);
+                        }
+                        group.add(b);
                     }
                 }
-                count.setText(visible.size() + " repère(s) · " + all.size() + " au total");
+
+                visibleRows.clear();
+                int visibleCount = 0;
+                for (List<Bookmark> group : groups.values()) {
+                    if (group.isEmpty()) continue;
+                    Bookmark first = group.get(0);
+                    String title = first.videoTitle.trim().isEmpty() ? "Vidéo YouTube" : first.videoTitle.trim();
+                    visibleRows.add(LibraryRow.header(title + "  ·  " + group.size()));
+                    for (Bookmark b : group) {
+                        visibleRows.add(LibraryRow.bookmark(b));
+                        visibleCount++;
+                    }
+                }
+                count.setText(visibleCount + " repère(s) · " + all.size() + " au total");
                 adapter.notifyDataSetChanged();
             };
             refresh.run();
@@ -280,8 +328,10 @@ public final class VideoBookmarkButton {
             });
 
             list.setOnItemClickListener((parent, view, position, itemId) -> {
-                if (position < 0 || position >= visible.size()) return;
-                Bookmark selected = visible.get(position);
+                if (position < 0 || position >= visibleRows.size()) return;
+                LibraryRow row = visibleRows.get(position);
+                if (row.isHeader()) return;
+                Bookmark selected = row.bookmark;
                 if (selected.videoId.equals(videoId())) {
                     VideoInformation.seekTo(selected.timeMs);
                 } else {
@@ -300,8 +350,10 @@ public final class VideoBookmarkButton {
             });
 
             list.setOnItemLongClickListener((parent, view, position, itemId) -> {
-                if (position >= 0 && position < visible.size()) {
-                    Bookmark selected = visible.get(position);
+                if (position < 0 || position >= visibleRows.size()) return true;
+                LibraryRow row = visibleRows.get(position);
+                if (!row.isHeader()) {
+                    Bookmark selected = row.bookmark;
                     actions(context, selected.videoId, selected, () -> showAllBookmarks(context));
                     dialog.dismiss();
                 }
