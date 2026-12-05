@@ -1,0 +1,44 @@
+name: Video Bookmarks patch build
+
+on:
+  push:
+    branches:
+      - feature/video-bookmarks
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Compile Morphe patch bundle
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Cache Gradle
+        uses: burrunan/gradle-cache-action@v3
+
+      - name: Test patch and extension code
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./gradlew :patches:test :extensions:youtube:testDebugUnitTest --no-daemon
+
+      - name: Build Android patch bundle
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./gradlew :patches:buildAndroid -PpatchesName="Video Bookmarks" --no-daemon
+
+      - name: Upload .mpp artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: video-bookmarks-mpp
+          path: patches/build/libs/*.mpp
+          if-no-files-found: error
+          retention-days: 14
